@@ -1,0 +1,4 @@
+scenario,route_id,route_name,total_daily_ridership,boardings,revenue_miles
+Scen1,COR,Core Bus,105117,120000,45000
+Scen1,LRT,Light Rail Transit,60458,70000,18000
+Scen2,COR,Core Bus,110000,125000,45500
