@@ -79,7 +79,11 @@ def apply_route_allowlist_filter(
     return filtered, scenario_from_filtered
 
 
-st.set_page_config(page_title="Transit Scenario Metrics", layout="wide")
+st.set_page_config(
+    page_title="Transit Scenario Metrics",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
 
 st.title("Transit Scenario Metrics Dashboard")
 st.caption(
@@ -201,6 +205,380 @@ def scenario_options_from_sources(
     return sorted({s for s in scenarios if s})
 
 
+def render_route_ridership_map_section(
+    root_dir: str,
+    output_dir: str,
+    data_mode: str,
+    route_metrics: pd.DataFrame,
+    stop_activity: pd.DataFrame,
+    allowlist: set[str],
+) -> None:
+    st.subheader("Route Ridership Map")
+    map_scenarios = scenario_options_from_sources(root_dir, route_metrics, stop_activity)
+    if not map_scenarios:
+        st.info("No scenarios available for map display.")
+        return
+
+    map_sel_scenario = st.selectbox("Scenario (map)", map_scenarios, key="map_scenario")
+    map_all_routes = st.checkbox(
+        "Show all routes in scenario",
+        value=False,
+        key="map_all_routes",
+    )
+
+    cstyle1, cstyle2 = st.columns(2)
+    with cstyle1:
+        basemap_style = st.selectbox(
+            "Basemap",
+            ["carto-positron", "open-street-map", "white-bg"],
+            index=0,
+            key="map_basemap_style",
+        )
+    with cstyle2:
+        map_colorscale = st.selectbox(
+            "Line color scale",
+            ["Viridis", "Plasma", "Turbo", "Cividis"],
+            index=3,
+            key="map_colorscale",
+        )
+
+    if data_mode == "Precomputed output files":
+        route_map = load_route_map_data_from_output_dir(output_dir, map_sel_scenario)
+    else:
+        route_map = load_route_map_data(root_dir, map_sel_scenario)
+
+    if allowlist and not route_map.empty:
+        route_map = route_map[
+            route_map["route_id"].astype(str).str.strip().str.upper().isin(allowlist)
+        ].copy()
+
+    if route_map.empty:
+        st.info(
+            "No route geometry/ridership rows found for this scenario. "
+            "Check Transit_Link.shp and transit_rider_summary_link.csv files."
+        )
+        return
+
+    if map_all_routes:
+        route_links = route_map.copy()
+        map_title_route_text = "All Routes"
+    else:
+        map_routes = sorted(route_map["route_id"].dropna().unique().tolist())
+        map_sel_route = st.selectbox("Route (map)", map_routes, key="map_route")
+        route_links = route_map[route_map["route_id"] == map_sel_route].copy()
+        map_title_route_text = map_sel_route
+
+    cmap1, cmap2, cmap3 = st.columns(3)
+    with cmap1:
+        map_periods = sorted(route_links["period"].dropna().unique().tolist())
+        default_period_index = map_periods.index("pk") if "pk" in map_periods else 0
+        map_sel_period = st.selectbox(
+            "Period (map)",
+            map_periods,
+            index=default_period_index,
+            key="map_period",
+        )
+    with cmap2:
+        map_route_dirs = sorted(route_links["route_dir"].dropna().unique().tolist())
+        map_sel_route_dir = st.selectbox("RouteDir (map)", map_route_dirs, key="map_route_dir")
+    with cmap3:
+        map_metric = st.selectbox(
+            "Link value",
+            ["Total Ridership", "Ridership per Mile"],
+            index=0,
+            key="map_metric",
+        )
+
+    map_df = route_links[
+        (route_links["period"] == map_sel_period)
+        & (route_links["route_dir"] == map_sel_route_dir)
+    ].copy()
+
+    if map_df.empty:
+        st.info("No route links for that scenario/route/period/RouteDir combination.")
+        return
+
+    map_df = map_df.sort_values(["link_seq", "shape_link_seq"])
+    map_df = (
+        map_df.groupby(["route_id", "link_id", "link_seq"], as_index=False)
+        .agg({"riders": "max", "distance": "max", "lons": "first", "lats": "first"})
+        .sort_values(["route_id", "link_seq"])
+    )
+
+    if map_metric == "Ridership per Mile":
+        map_df["metric_value"] = map_df["riders"] / map_df["distance"]
+        map_df.loc[
+            map_df["distance"].isna() | (map_df["distance"] <= 0),
+            "metric_value",
+        ] = None
+        metric_label = "Ridership per Mile"
+    else:
+        map_df["metric_value"] = map_df["riders"]
+        metric_label = "Ridership"
+
+    map_df["riders_per_mile"] = map_df["riders"] / map_df["distance"]
+    map_df.loc[
+        map_df["distance"].isna() | (map_df["distance"] <= 0),
+        "riders_per_mile",
+    ] = None
+
+    valid_metric = map_df["metric_value"].dropna()
+    if valid_metric.empty:
+        st.info(
+            "No valid link values found for the selected metric. "
+            "Try Total Ridership or confirm link distances are available."
+        )
+        map_df = map_df.iloc[0:0].copy()
+
+    vmin = float(valid_metric.min()) if not valid_metric.empty else 0.0
+    vmax = float(valid_metric.max()) if not valid_metric.empty else 1.0
+
+    all_lons: list[float] = []
+    all_lats: list[float] = []
+    fig_map = go.Figure()
+
+    render_fast_mode = map_all_routes or len(map_df) > 2500
+
+    if render_fast_mode:
+        # Fast mode batches many link geometries into a few traces to keep the UI responsive.
+        n_bins = min(8, max(1, int(valid_metric.nunique())))
+        if n_bins == 1:
+            map_df["_rider_bin"] = 0
+        else:
+            map_df["_rider_bin"] = pd.qcut(
+                map_df["metric_value"].rank(method="first"),
+                q=n_bins,
+                labels=False,
+                duplicates="drop",
+            )
+
+        bin_ids = sorted(map_df["_rider_bin"].dropna().astype(int).unique().tolist())
+        for bin_id in bin_ids:
+            sub = map_df.loc[map_df["_rider_bin"] == bin_id]
+            if sub.empty:
+                continue
+
+            frac = 0.5 if len(bin_ids) == 1 else (bin_id / max(1, (len(bin_ids) - 1)))
+            color = px.colors.sample_colorscale(map_colorscale, [frac])[0]
+            width = 2.0 + (5.0 * frac)
+
+            bin_lons: list[float | None] = []
+            bin_lats: list[float | None] = []
+
+            for row in sub.itertuples(index=False):
+                lons = list(row.lons)
+                lats = list(row.lats)
+                if not lons or not lats:
+                    continue
+
+                all_lons.extend(lons)
+                all_lats.extend(lats)
+
+                bin_lons.extend(lons)
+                bin_lons.append(None)
+                bin_lats.extend(lats)
+                bin_lats.append(None)
+
+            if bin_lons and bin_lats:
+                fig_map.add_trace(
+                    go.Scattermapbox(
+                        lon=bin_lons,
+                        lat=bin_lats,
+                        mode="lines",
+                        line={"color": color, "width": width},
+                        hoverinfo="skip",
+                        showlegend=False,
+                    )
+                )
+
+        # Keep hover popups in fast mode via one lightweight point layer.
+        hover_enabled = st.checkbox(
+            "Enable popups in fast mode",
+            value=True,
+            key="map_fast_mode_hover",
+            help="Adds midpoint hover points for link details while keeping batched line rendering.",
+        )
+        max_hover_points = 5000
+        hover_df = map_df.head(max_hover_points)
+        if hover_enabled and not hover_df.empty:
+            hover_lons: list[float] = []
+            hover_lats: list[float] = []
+            hover_route: list[str] = []
+            hover_link: list[str] = []
+            hover_seq: list[float] = []
+            hover_riders: list[float] = []
+            hover_rpm: list[float] = []
+            hover_metric_value: list[float] = []
+
+            for row in hover_df.itertuples(index=False):
+                lons = list(row.lons)
+                lats = list(row.lats)
+                if not lons or not lats:
+                    continue
+
+                if pd.isna(row.metric_value):
+                    continue
+
+                mid_idx = len(lons) // 2
+                hover_lons.append(float(lons[mid_idx]))
+                hover_lats.append(float(lats[mid_idx]))
+                hover_route.append(str(row.route_id))
+                hover_link.append(str(row.link_id))
+                hover_seq.append(float(row.link_seq))
+                hover_riders.append(float(row.riders))
+                hover_rpm.append(
+                    float(row.riders_per_mile) if pd.notna(row.riders_per_mile) else float("nan")
+                )
+                hover_metric_value.append(float(row.metric_value))
+
+            if hover_lons and hover_lats:
+                fig_map.add_trace(
+                    go.Scattermapbox(
+                        lon=hover_lons,
+                        lat=hover_lats,
+                        mode="markers",
+                        marker={"size": 8, "color": "rgba(0,0,0,0)", "opacity": 0.01},
+                        customdata=list(
+                            zip(
+                                hover_route,
+                                hover_link,
+                                hover_seq,
+                                hover_riders,
+                                hover_rpm,
+                                hover_metric_value,
+                            )
+                        ),
+                        hovertemplate=(
+                            "Route: %{customdata[0]}<br>"
+                            "Link: %{customdata[1]}<br>"
+                            "LinkSeq: %{customdata[2]}<br>"
+                            "Riders: %{customdata[3]:,.1f}<br>"
+                            "Riders/Mile: %{customdata[4]:,.2f}<br>"
+                            + metric_label
+                            + ": %{customdata[5]:,.2f}<extra></extra>"
+                        ),
+                        showlegend=False,
+                    )
+                )
+
+            if len(map_df) > max_hover_points:
+                st.caption(
+                    f"Popups shown for first {max_hover_points:,} links in fast mode to keep performance responsive."
+                )
+
+        st.caption(
+            "Performance mode is active for this view: links are batched to avoid freezing "
+            "when many routes are displayed at once."
+        )
+    else:
+        for row in map_df.itertuples(index=False):
+            lons = list(row.lons)
+            lats = list(row.lats)
+            if not lons or not lats:
+                continue
+
+            metric_val = row.metric_value
+            if pd.isna(metric_val):
+                continue
+
+            metric_val_num = float(metric_val)
+            rpm_val = row.riders_per_mile
+            rpm_text = f"{float(rpm_val):,.2f}" if pd.notna(rpm_val) else "n/a"
+            color = riders_to_color(metric_val_num, vmin, vmax, map_colorscale)
+            width_ratio = 0.5 if vmax <= vmin else (metric_val_num - vmin) / (vmax - vmin)
+            width = 2.0 + (6.0 * width_ratio)
+
+            all_lons.extend(lons)
+            all_lats.extend(lats)
+
+            fig_map.add_trace(
+                go.Scattermapbox(
+                    lon=lons,
+                    lat=lats,
+                    mode="lines",
+                    line={"color": color, "width": width},
+                    hovertemplate=(
+                        f"Route: {row.route_id}<br>"
+                        f"Link: {row.link_id}<br>"
+                        f"LinkSeq: {row.link_seq}<br>"
+                        f"Riders: {float(row.riders):,.1f}<br>"
+                        f"Riders/Mile: {rpm_text}<br>"
+                        f"{metric_label}: {metric_val_num:,.2f}<extra></extra>"
+                    ),
+                    showlegend=False,
+                )
+            )
+
+    if not all_lons or not all_lats:
+        st.info("No mappable coordinates found for selected route links.")
+        return
+
+    center_lon = sum(all_lons) / len(all_lons)
+    center_lat = sum(all_lats) / len(all_lats)
+
+    # Add a hidden marker so the riders colorbar is visible.
+    fig_map.add_trace(
+        go.Scattermapbox(
+            lon=[center_lon],
+            lat=[center_lat],
+            mode="markers",
+            marker={
+                "size": 0.1,
+                "color": [vmin],
+                "colorscale": map_colorscale,
+                "cmin": vmin,
+                "cmax": vmax,
+                "showscale": True,
+                "colorbar": {"title": metric_label},
+            },
+            opacity=0.0,
+            hoverinfo="skip",
+            showlegend=False,
+        )
+    )
+
+    fig_map.update_layout(
+        title=(
+            f"{map_title_route_text} {metric_label.lower()} in {map_sel_scenario} "
+            f"({map_sel_period}, RouteDir {map_sel_route_dir})"
+        ),
+        mapbox={
+            "style": basemap_style,
+            "center": {"lat": center_lat, "lon": center_lon},
+            "zoom": 9 if map_all_routes else 11,
+        },
+        margin={"l": 0, "r": 0, "t": 48, "b": 0},
+    )
+    st.plotly_chart(
+        fig_map,
+        use_container_width=True,
+        config={"scrollZoom": True},
+    )
+
+    show_table(
+        map_df[
+            [
+                "route_id",
+                "link_seq",
+                "link_id",
+                "distance",
+                "riders",
+                "riders_per_mile",
+            ]
+        ]
+        .rename(
+            columns={
+                "riders": "Ridership",
+                "riders_per_mile": "Ridership per Mile",
+            }
+        )
+        .sort_values(
+            ["route_id", "link_seq"]
+        ),
+        key="route_link_map_table",
+    )
+
+
 with st.sidebar:
     st.header("Inputs")
     root_dir = st.text_input("Root directory", value="..")
@@ -268,6 +646,15 @@ if route_metrics.empty:
         "No metric tables were produced. Check scenario paths and available outputs."
     )
     st.stop()
+
+render_route_ridership_map_section(
+    root_dir=root_dir,
+    output_dir=output_dir,
+    data_mode=data_mode,
+    route_metrics=route_metrics,
+    stop_activity=stop_activity,
+    allowlist=allowlist,
+)
 
 st.subheader("Route / Mode Comparisons")
 if route_metrics.empty:
@@ -456,362 +843,3 @@ else:
             key="stop_profile_table",
         )
 
-st.subheader("Route Ridership Map")
-map_scenarios = scenario_options_from_sources(root_dir, route_metrics, stop_activity)
-if not map_scenarios:
-    st.info("No scenarios available for map display.")
-else:
-    map_sel_scenario = st.selectbox("Scenario (map)", map_scenarios, key="map_scenario")
-    map_all_routes = st.checkbox(
-        "Show all routes in scenario",
-        value=False,
-        key="map_all_routes",
-    )
-
-    cstyle1, cstyle2 = st.columns(2)
-    with cstyle1:
-        basemap_style = st.selectbox(
-            "Basemap",
-            ["carto-positron", "open-street-map", "white-bg"],
-            index=0,
-            key="map_basemap_style",
-        )
-    with cstyle2:
-        map_colorscale = st.selectbox(
-            "Line color scale",
-            ["Viridis", "Plasma", "Turbo", "Cividis"],
-            index=3,
-            key="map_colorscale",
-        )
-
-    if data_mode == "Precomputed output files":
-        route_map = load_route_map_data_from_output_dir(output_dir, map_sel_scenario)
-    else:
-        route_map = load_route_map_data(root_dir, map_sel_scenario)
-    if allowlist and not route_map.empty:
-        route_map = route_map[
-            route_map["route_id"].astype(str).str.strip().str.upper().isin(allowlist)
-        ].copy()
-
-    if route_map.empty:
-        st.info(
-            "No route geometry/ridership rows found for this scenario. "
-            "Check Transit_Link.shp and transit_rider_summary_link.csv files."
-        )
-    else:
-        if map_all_routes:
-            route_links = route_map.copy()
-            map_title_route_text = "All Routes"
-        else:
-            map_routes = sorted(route_map["route_id"].dropna().unique().tolist())
-            map_sel_route = st.selectbox("Route (map)", map_routes, key="map_route")
-            route_links = route_map[route_map["route_id"] == map_sel_route].copy()
-            map_title_route_text = map_sel_route
-
-        cmap1, cmap2, cmap3 = st.columns(3)
-        with cmap1:
-            map_periods = sorted(route_links["period"].dropna().unique().tolist())
-            default_period_index = map_periods.index("pk") if "pk" in map_periods else 0
-            map_sel_period = st.selectbox(
-                "Period (map)",
-                map_periods,
-                index=default_period_index,
-                key="map_period",
-            )
-        with cmap2:
-            map_route_dirs = sorted(route_links["route_dir"].dropna().unique().tolist())
-            map_sel_route_dir = st.selectbox("RouteDir (map)", map_route_dirs, key="map_route_dir")
-        with cmap3:
-            map_metric = st.selectbox(
-                "Link value",
-                ["Total Ridership", "Ridership per Mile"],
-                index=0,
-                key="map_metric",
-            )
-
-        map_df = route_links[
-            (route_links["period"] == map_sel_period)
-            & (route_links["route_dir"] == map_sel_route_dir)
-        ].copy()
-
-        if map_df.empty:
-            st.info("No route links for that scenario/route/period/RouteDir combination.")
-        else:
-            map_df = map_df.sort_values(["link_seq", "shape_link_seq"])
-            map_df = (
-                map_df.groupby(["route_id", "link_id", "link_seq"], as_index=False)
-                .agg({"riders": "max", "distance": "max", "lons": "first", "lats": "first"})
-                .sort_values(["route_id", "link_seq"])
-            )
-
-            if map_metric == "Ridership per Mile":
-                map_df["metric_value"] = map_df["riders"] / map_df["distance"]
-                map_df.loc[
-                    map_df["distance"].isna() | (map_df["distance"] <= 0),
-                    "metric_value",
-                ] = None
-                metric_label = "Ridership per Mile"
-            else:
-                map_df["metric_value"] = map_df["riders"]
-                metric_label = "Ridership"
-
-            map_df["riders_per_mile"] = map_df["riders"] / map_df["distance"]
-            map_df.loc[
-                map_df["distance"].isna() | (map_df["distance"] <= 0),
-                "riders_per_mile",
-            ] = None
-
-            valid_metric = map_df["metric_value"].dropna()
-            if valid_metric.empty:
-                st.info(
-                    "No valid link values found for the selected metric. "
-                    "Try Total Ridership or confirm link distances are available."
-                )
-                map_df = map_df.iloc[0:0].copy()
-
-            vmin = float(valid_metric.min()) if not valid_metric.empty else 0.0
-            vmax = float(valid_metric.max()) if not valid_metric.empty else 1.0
-
-            all_lons: list[float] = []
-            all_lats: list[float] = []
-            fig_map = go.Figure()
-
-            render_fast_mode = map_all_routes or len(map_df) > 2500
-
-            if render_fast_mode:
-                # Fast mode batches many link geometries into a few traces to keep the UI responsive.
-                n_bins = min(8, max(1, int(valid_metric.nunique())))
-                if n_bins == 1:
-                    map_df["_rider_bin"] = 0
-                else:
-                    map_df["_rider_bin"] = pd.qcut(
-                        map_df["metric_value"].rank(method="first"),
-                        q=n_bins,
-                        labels=False,
-                        duplicates="drop",
-                    )
-
-                bin_ids = sorted(map_df["_rider_bin"].dropna().astype(int).unique().tolist())
-                for bin_id in bin_ids:
-                    sub = map_df.loc[map_df["_rider_bin"] == bin_id]
-                    if sub.empty:
-                        continue
-
-                    frac = 0.5 if len(bin_ids) == 1 else (bin_id / max(1, (len(bin_ids) - 1)))
-                    color = px.colors.sample_colorscale(map_colorscale, [frac])[0]
-                    width = 2.0 + (5.0 * frac)
-
-                    bin_lons: list[float | None] = []
-                    bin_lats: list[float | None] = []
-
-                    for row in sub.itertuples(index=False):
-                        lons = list(row.lons)
-                        lats = list(row.lats)
-                        if not lons or not lats:
-                            continue
-
-                        all_lons.extend(lons)
-                        all_lats.extend(lats)
-
-                        bin_lons.extend(lons)
-                        bin_lons.append(None)
-                        bin_lats.extend(lats)
-                        bin_lats.append(None)
-
-                    if bin_lons and bin_lats:
-                        fig_map.add_trace(
-                            go.Scattermapbox(
-                                lon=bin_lons,
-                                lat=bin_lats,
-                                mode="lines",
-                                line={"color": color, "width": width},
-                                hoverinfo="skip",
-                                showlegend=False,
-                            )
-                        )
-
-                # Keep hover popups in fast mode via one lightweight point layer.
-                hover_enabled = st.checkbox(
-                    "Enable popups in fast mode",
-                    value=True,
-                    key="map_fast_mode_hover",
-                    help="Adds midpoint hover points for link details while keeping batched line rendering.",
-                )
-                max_hover_points = 5000
-                hover_df = map_df.head(max_hover_points)
-                if hover_enabled and not hover_df.empty:
-                    hover_lons: list[float] = []
-                    hover_lats: list[float] = []
-                    hover_route: list[str] = []
-                    hover_link: list[str] = []
-                    hover_seq: list[float] = []
-                    hover_riders: list[float] = []
-                    hover_rpm: list[float] = []
-                    hover_metric_value: list[float] = []
-
-                    for row in hover_df.itertuples(index=False):
-                        lons = list(row.lons)
-                        lats = list(row.lats)
-                        if not lons or not lats:
-                            continue
-
-                        if pd.isna(row.metric_value):
-                            continue
-
-                        mid_idx = len(lons) // 2
-                        hover_lons.append(float(lons[mid_idx]))
-                        hover_lats.append(float(lats[mid_idx]))
-                        hover_route.append(str(row.route_id))
-                        hover_link.append(str(row.link_id))
-                        hover_seq.append(float(row.link_seq))
-                        hover_riders.append(float(row.riders))
-                        hover_rpm.append(
-                            float(row.riders_per_mile) if pd.notna(row.riders_per_mile) else float("nan")
-                        )
-                        hover_metric_value.append(float(row.metric_value))
-
-                    if hover_lons and hover_lats:
-                        fig_map.add_trace(
-                            go.Scattermapbox(
-                                lon=hover_lons,
-                                lat=hover_lats,
-                                mode="markers",
-                                marker={"size": 8, "color": "rgba(0,0,0,0)", "opacity": 0.01},
-                                customdata=list(
-                                    zip(
-                                        hover_route,
-                                        hover_link,
-                                        hover_seq,
-                                        hover_riders,
-                                        hover_rpm,
-                                        hover_metric_value,
-                                    )
-                                ),
-                                hovertemplate=(
-                                    "Route: %{customdata[0]}<br>"
-                                    "Link: %{customdata[1]}<br>"
-                                    "LinkSeq: %{customdata[2]}<br>"
-                                    "Riders: %{customdata[3]:,.1f}<br>"
-                                    "Riders/Mile: %{customdata[4]:,.2f}<br>"
-                                    + metric_label
-                                    + ": %{customdata[5]:,.2f}<extra></extra>"
-                                ),
-                                showlegend=False,
-                            )
-                        )
-
-                    if len(map_df) > max_hover_points:
-                        st.caption(
-                            f"Popups shown for first {max_hover_points:,} links in fast mode to keep performance responsive."
-                        )
-
-                st.caption(
-                    "Performance mode is active for this view: links are batched to avoid freezing "
-                    "when many routes are displayed at once."
-                )
-            else:
-                for row in map_df.itertuples(index=False):
-                    lons = list(row.lons)
-                    lats = list(row.lats)
-                    if not lons or not lats:
-                        continue
-
-                    metric_val = row.metric_value
-                    if pd.isna(metric_val):
-                        continue
-
-                    metric_val_num = float(metric_val)
-                    rpm_val = row.riders_per_mile
-                    rpm_text = f"{float(rpm_val):,.2f}" if pd.notna(rpm_val) else "n/a"
-                    color = riders_to_color(metric_val_num, vmin, vmax, map_colorscale)
-                    width_ratio = 0.5 if vmax <= vmin else (metric_val_num - vmin) / (vmax - vmin)
-                    width = 2.0 + (6.0 * width_ratio)
-
-                    all_lons.extend(lons)
-                    all_lats.extend(lats)
-
-                    fig_map.add_trace(
-                        go.Scattermapbox(
-                            lon=lons,
-                            lat=lats,
-                            mode="lines",
-                            line={"color": color, "width": width},
-                            hovertemplate=(
-                                f"Route: {row.route_id}<br>"
-                                f"Link: {row.link_id}<br>"
-                                f"LinkSeq: {row.link_seq}<br>"
-                                f"Riders: {float(row.riders):,.1f}<br>"
-                                f"Riders/Mile: {rpm_text}<br>"
-                                f"{metric_label}: {metric_val_num:,.2f}<extra></extra>"
-                            ),
-                            showlegend=False,
-                        )
-                    )
-
-            if not all_lons or not all_lats:
-                st.info("No mappable coordinates found for selected route links.")
-            else:
-                center_lon = sum(all_lons) / len(all_lons)
-                center_lat = sum(all_lats) / len(all_lats)
-
-                # Add a hidden marker so the riders colorbar is visible.
-                fig_map.add_trace(
-                    go.Scattermapbox(
-                        lon=[center_lon],
-                        lat=[center_lat],
-                        mode="markers",
-                        marker={
-                            "size": 0.1,
-                            "color": [vmin],
-                            "colorscale": map_colorscale,
-                            "cmin": vmin,
-                            "cmax": vmax,
-                            "showscale": True,
-                            "colorbar": {"title": metric_label},
-                        },
-                        opacity=0.0,
-                        hoverinfo="skip",
-                        showlegend=False,
-                    )
-                )
-
-                fig_map.update_layout(
-                    title=(
-                        f"{map_title_route_text} {metric_label.lower()} in {map_sel_scenario} "
-                        f"({map_sel_period}, RouteDir {map_sel_route_dir})"
-                    ),
-                    mapbox={
-                        "style": basemap_style,
-                        "center": {"lat": center_lat, "lon": center_lon},
-                        "zoom": 9 if map_all_routes else 11,
-                    },
-                    margin={"l": 0, "r": 0, "t": 48, "b": 0},
-                )
-                st.plotly_chart(
-                    fig_map,
-                    use_container_width=True,
-                    config={"scrollZoom": True},
-                )
-
-                show_table(
-                    map_df[
-                        [
-                            "route_id",
-                            "link_seq",
-                            "link_id",
-                            "distance",
-                            "riders",
-                            "riders_per_mile",
-                        ]
-                    ]
-                    .rename(
-                        columns={
-                            "riders": "Ridership",
-                            "riders_per_mile": "Ridership per Mile",
-                        }
-                    )
-                    .sort_values(
-                        ["route_id", "link_seq"]
-                    ),
-                    key="route_link_map_table",
-                )
