@@ -560,18 +560,19 @@ def parse_route_link_ridership(file_path: Path) -> pd.DataFrame:
 
 def build_route_link_map_table(root_dir: Path, scenario: str | None = None) -> pd.DataFrame:
     root_dir = root_dir.resolve()
+    scenario_filter = scenario.lower() if scenario else None
     merged_rows: list[pd.DataFrame] = []
 
     for link_file in _discover_rider_link_files(root_dir):
-        if scenario and _extract_scenario_from_path(link_file).lower() != scenario.lower():
+        if scenario_filter and _extract_scenario_from_path(link_file).lower() != scenario_filter:
             continue
 
         ridership = parse_route_link_ridership(link_file)
         if ridership.empty:
             continue
 
-        scenario = str(ridership["scenario"].iloc[0])
-        shp = _transit_link_shapefile_for_scenario(root_dir, scenario)
+        ridership_scenario = str(ridership["scenario"].iloc[0])
+        shp = _transit_link_shapefile_for_scenario(root_dir, ridership_scenario)
         geometry = _read_transit_link_geometry(shp)
         if geometry.empty:
             continue

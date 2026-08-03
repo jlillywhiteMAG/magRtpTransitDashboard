@@ -222,7 +222,7 @@ def render_route_ridership_map_section(
     map_sel_scenario = st.selectbox("Scenario (map)", map_scenarios, key="map_scenario")
     map_all_routes = st.checkbox(
         "Show all routes in scenario",
-        value=False,
+        value=True,
         key="map_all_routes",
     )
 
