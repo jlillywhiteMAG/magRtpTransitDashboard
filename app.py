@@ -25,7 +25,7 @@ except Exception as exc:  # pragma: no cover - environment dependent
 
 def show_table(df: pd.DataFrame, *, key: str, max_preview_rows: int = 250) -> None:
     if PYARROW_OK:
-        st.dataframe(df, use_container_width=True)
+        st.dataframe(df, use_container_width=True, hide_index=True)
         return
 
     preview = df.head(max_preview_rows)
@@ -90,6 +90,53 @@ st.caption(
     "Compare route boardings within scenarios and across scenarios. "
     "Boardings and boardings-per-mile are sourced from transit boarding summary route files."
 )
+
+st.subheader("Scenario Guide")
+st.markdown(
+    "Scenarios are organized as paired alternatives for competing projects, plus all-project variants."
+)
+
+scenario_guide = pd.DataFrame(
+    [
+        {
+            "Scenario": "Scen1",
+            "Project Set": "Competing-project alternative A",
+            "Mode Assumption": "Mixed transit modes (for example: light rail, BRT, enhanced bus)",
+            "How It Differs": "Includes one project when two projects are expected to compete for riders.",
+        },
+        {
+            "Scenario": "Scen2",
+            "Project Set": "Competing-project alternative B",
+            "Mode Assumption": "Mixed transit modes (for example: light rail, BRT, express bus)",
+            "How It Differs": "Includes the competing project not included in Scen1.",
+        },
+        {
+            "Scenario": "Scen3",
+            "Project Set": "Same project list as Scen1",
+            "Mode Assumption": "All projects modeled as enhanced bus",
+            "How It Differs": "Enhanced-bus version of Scen1.",
+        },
+        {
+            "Scenario": "Scen4",
+            "Project Set": "Same project list as Scen2",
+            "Mode Assumption": "All projects modeled as enhanced bus",
+            "How It Differs": "Enhanced-bus version of Scen2.",
+        },
+        {
+            "Scenario": "Scen5",
+            "Project Set": "All projects included",
+            "Mode Assumption": "Mixed transit modes",
+            "How It Differs": "Full build with mode-specific assumptions.",
+        },
+        {
+            "Scenario": "Scen6",
+            "Project Set": "All projects included",
+            "Mode Assumption": "All projects modeled as enhanced bus",
+            "How It Differs": "Enhanced-bus version of full build (Scen5).",
+        },
+    ]
+)
+show_table(scenario_guide, key="scenario_guide", max_preview_rows=20)
 
 if not PYARROW_OK:
     st.warning(
