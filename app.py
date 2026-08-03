@@ -107,7 +107,7 @@ scenario_guide = pd.DataFrame(
         {
             "Scenario": "Scen2",
             "Project Set": "Competing-project alternative B",
-            "Mode Assumption": "Mixed transit modes (for example: light rail, BRT, express bus)",
+            "Mode Assumption": "Mixed transit modes (for example: light rail, BRT, enhanced bus)",
             "How It Differs": "Includes the competing project not included in Scen1.",
         },
         {
