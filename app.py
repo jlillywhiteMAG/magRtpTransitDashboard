@@ -428,7 +428,7 @@ def render_route_ridership_map_section(
 
             if bin_lons and bin_lats:
                 fig_map.add_trace(
-                    go.Scattermapbox(
+                    go.Scattermap(
                         lon=bin_lons,
                         lat=bin_lats,
                         mode="lines",
@@ -480,7 +480,7 @@ def render_route_ridership_map_section(
 
             if hover_lons and hover_lats:
                 fig_map.add_trace(
-                    go.Scattermapbox(
+                    go.Scattermap(
                         lon=hover_lons,
                         lat=hover_lats,
                         mode="markers",
@@ -539,7 +539,7 @@ def render_route_ridership_map_section(
             all_lats.extend(lats)
 
             fig_map.add_trace(
-                go.Scattermapbox(
+                go.Scattermap(
                     lon=lons,
                     lat=lats,
                     mode="lines",
@@ -565,7 +565,7 @@ def render_route_ridership_map_section(
 
     # Add a hidden marker so the riders colorbar is visible.
     fig_map.add_trace(
-        go.Scattermapbox(
+        go.Scattermap(
             lon=[center_lon],
             lat=[center_lat],
             mode="markers",
@@ -589,7 +589,7 @@ def render_route_ridership_map_section(
             f"{map_title_route_text} {metric_label.lower()} in {map_sel_scenario} "
             f"({map_sel_period}, RouteDir {map_sel_route_dir})"
         ),
-        mapbox={
+        map={
             "style": basemap_style,
             "center": {"lat": center_lat, "lon": center_lon},
             "zoom": 9 if map_all_routes else 11,
